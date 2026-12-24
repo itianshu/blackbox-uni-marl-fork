@@ -93,14 +93,17 @@ async def _chat_completion(
         payload["tools"] = tools
 
     async with httpx.AsyncClient(timeout=request_timeout_seconds) as client:
+        # Do not retry the whole HTTP turn here. Replica migration is resumed
+        # below the gateway by FullyAsyncLLMServerClient from the last confirmed
+        # token prefix. Re-posting this payload would start the turn over and can
+        # duplicate tool calls or other agent-side effects.
         response = await client.post(
             f"{base_url.rstrip('/')}/chat/completions",
             json=payload,
         )
         response.raise_for_status()
         data = response.json()
-
-    return str(data["choices"][0]["message"].get("content", ""))
+        return str(data["choices"][0]["message"].get("content", ""))
 
 
 async def multi_agent_runner(

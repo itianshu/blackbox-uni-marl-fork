@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from uuid import uuid4
 
 from .replica_clone import abort_replica
 from .types import BorrowPlan, LendRecord, PolicyInferenceHandles, SchedulingConfig
@@ -51,15 +52,31 @@ class BoundaryExecutor:
         self.assert_stable()
         self.transaction = "BORROWING"
         started = time.monotonic()
-        self._trace("borrow_start", step, lender=plan.home_policy, borrower=plan.donor)
+        transaction_id = uuid4().hex
+        self._trace("borrow_start", step, transaction_id=transaction_id,
+                    lender=plan.home_policy, borrower=plan.donor)
         try:
             result = asyncio.run(self._borrow(plan, step, home_already_sleeping))
-            self._trace("borrow_complete", step, lender=plan.home_policy, borrower=plan.donor,
-                        lend_id=result.lend_id, execution_s=time.monotonic() - started)
+            if self.scheduler is not None:
+                self.scheduler.note_borrow_started(result)
+            execution_s = time.monotonic() - started
+            self._trace(
+                "borrow_complete", step,
+                transaction_id=transaction_id,
+                lender=plan.home_policy,
+                borrower=plan.donor,
+                lend_id=result.lend_id,
+                execution_s=execution_s,
+                trigger_to_routing_ready_s=execution_s,
+                stage_timings_s=result.borrow_timings,
+                home_servers=[r.server_address for r in result.home_replicas],
+                guest_servers=[g.server_address for g in result.guests],
+            )
             self.transaction = None
             return result
         except BaseException as exc:
-            self._trace("borrow_failed", step, error=str(exc), execution_s=time.monotonic() - started)
+            self._trace("borrow_failed", step, transaction_id=transaction_id,
+                        error=str(exc), execution_s=time.monotonic() - started)
             self.failure = exc
             raise
 
@@ -75,19 +92,36 @@ class BoundaryExecutor:
         self.assert_stable()
         self.transaction = "RETURNING"
         started = time.monotonic()
-        self._trace("return_start", step, lend_id=lend.lend_id, lender=lend.home_policy,
+        transaction_id = uuid4().hex
+        self._trace("return_start", step, transaction_id=transaction_id,
+                    lend_id=lend.lend_id, lender=lend.home_policy,
                     borrower=lend.donor, early=early)
         try:
-            asyncio.run(self._return(lend, step, early, reactivate_home))
+            stage_timings = asyncio.run(self._return(lend, step, early, reactivate_home))
         except BaseException as exc:
-            self._trace("return_failed", step, lend_id=lend.lend_id, error=str(exc))
+            self._trace("return_failed", step, transaction_id=transaction_id,
+                        lend_id=lend.lend_id, error=str(exc),
+                        execution_s=time.monotonic() - started)
             self.failure = exc
             raise
         self.transaction = None
         if self.scheduler is not None:
             self.scheduler.note_lend_returned(lend, step=step, early=early)
-        self._trace("return_complete", step, lend_id=lend.lend_id, early=early,
-                    execution_s=time.monotonic() - started)
+        execution_s = time.monotonic() - started
+        self._trace(
+            "return_complete", step,
+            transaction_id=transaction_id,
+            lend_id=lend.lend_id,
+            lender=lend.home_policy,
+            borrower=lend.donor,
+            early=early,
+            execution_s=execution_s,
+            trigger_to_routing_ready_s=execution_s,
+            stage_timings_s=stage_timings,
+            home_servers=[r.server_address for r in lend.home_replicas],
+            guest_servers=[g.server_address for g in lend.guests],
+            reactivate_home=reactivate_home,
+        )
         return True
 
     def _trace(self, kind, step, **detail):
@@ -136,6 +170,7 @@ class BoundaryExecutor:
         unit = list(plan.home_replicas)
         timeout = self.config.borrow_drain_timeout_s
         guests: list = []
+        timings: dict[str, float] = {}
         stage = 4 if home_already_sleeping else 0
         try:
             if not home_already_sleeping:
@@ -148,10 +183,14 @@ class BoundaryExecutor:
                 # Mark before the remote call: it may mutate the LB and then raise.
                 # A failure here is terminal because remote completion is uncertain.
                 stage = 1
+                t0 = time.monotonic()
                 await self._ray(home_h.lb_handle.remove_servers.remote(list(home_servers)))
+                timings["remove_home_routing"] = time.monotonic() - t0
                 # 2. abort in-flight (clients transparently retry elsewhere)
+                t0 = time.monotonic()
                 await asyncio.wait_for(
                     asyncio.gather(*[abort_replica(r) for r in unit]), timeout)
+                timings["abort_home_requests"] = time.monotonic() - t0
                 stage = 2
                 # 3. home scm: stop covering these replicas in the policy's own
                 #    update_weights (I1)
@@ -163,28 +202,37 @@ class BoundaryExecutor:
                 # therefore stops the transaction without waking another engine.
                 stage = 4
                 await asyncio.wait_for(asyncio.gather(*[r.sleep() for r in unit]), timeout)
-                logger.info("dynamic_inference: %s sleep in %.2fs", plan.home_policy, time.perf_counter() - t0)
+                timings["home_sleep"] = time.perf_counter() - t0
+                logger.info("dynamic_inference: %s sleep in %.2fs", plan.home_policy, timings["home_sleep"])
             # 5. wake the pre-created guests (I3: home is fully asleep first)
+            t0 = time.monotonic()
             guests = await self.guest_engine.guests_for(plan.home_policy, plan.donor, unit)
+            timings["reserve_guest"] = time.monotonic() - t0
             t0 = time.perf_counter()
             # guests_for reserves the unit. Retain that reservation on failure;
             # a timed-out wake can still be running remotely.
             stage = 5
             await asyncio.wait_for(asyncio.gather(*[g.wake_up() for g in guests]), timeout)
-            logger.info("dynamic_inference: %s guest wake in %.2fs", plan.donor, time.perf_counter() - t0)
+            timings["guest_wake"] = time.perf_counter() - t0
+            logger.info("dynamic_inference: %s guest wake in %.2fs", plan.donor, timings["guest_wake"])
             # 6. Clone the target policy published vLLM version, without actor access.
             t0 = time.perf_counter()
             await self._clone_weights(
                 plan.donor, guests, step,
                 timeout=self.config.weight_sync_timeout_s,
             )
-            logger.info("dynamic_inference: %s vLLM clone in %.2fs", plan.donor, time.perf_counter() - t0)
+            timings["weight_sync"] = time.perf_counter() - t0
+            logger.info("dynamic_inference: %s vLLM clone in %.2fs", plan.donor, timings["weight_sync"])
             stage = 6
+            t0 = time.monotonic()
             self._add_replicas(donor_h.standalone_checkpoint_manager, guests)
+            timings["publish_guest_to_checkpoint_manager"] = time.monotonic() - t0
             # 7. donor LB: route to the guests (least-loaded sends them traffic
             #    naturally; I5 — weights are already correct)
+            t0 = time.monotonic()
             await self._ray(donor_h.lb_handle.add_servers.remote(
                 {g.server_address: g.server_handle for g in guests}))
+            timings["add_guest_routing"] = time.monotonic() - t0
         except Exception as exc:
             raise BorrowFailedError(
                 f"borrow {plan.home_policy}->{plan.donor} failed at stage {stage}: {type(exc).__name__}: {exc!r}") from exc
@@ -194,9 +242,8 @@ class BoundaryExecutor:
             lend_id=self.scheduler.next_lend_id() if self.scheduler else 0,
             home_policy=plan.home_policy, donor=plan.donor,
             home_replicas=unit, guests=guests, since_step=step,
+            borrow_timings=timings,
         )
-        if self.scheduler is not None:
-            self.scheduler.note_borrow_started(lend)
         logger.info("dynamic_inference: borrow %s -> %s at step %d",
                     plan.home_policy, plan.donor, step)
         return lend
@@ -215,15 +262,20 @@ class BoundaryExecutor:
         guests = list(lend.guests)
         timeout = self.config.borrow_drain_timeout_s
         home_servers = {r.server_address: r.server_handle for r in unit}
+        timings: dict[str, float] = {}
         try:
             if lend.return_stage < 1:
                 # 1. donor LB: stop routing to the guests (I6)
+                t0 = time.monotonic()
                 await self._ray(donor_h.lb_handle.remove_servers.remote(
                     [g.server_address for g in guests]))
+                timings["remove_guest_routing"] = time.monotonic() - t0
                 lend.return_stage = 1
             if lend.return_stage < 2:
+                t0 = time.monotonic()
                 await asyncio.wait_for(
                     asyncio.gather(*[abort_replica(g) for g in guests]), timeout)
+                timings["abort_guest_requests"] = time.monotonic() - t0
                 lend.return_stage = 2
             if lend.return_stage < 3:
                 donor_h.standalone_checkpoint_manager.remove_replicas(guests)
@@ -231,8 +283,9 @@ class BoundaryExecutor:
                 #    weights are authoritative; the donor's trainer state moves on)
                 t0 = time.perf_counter()
                 await asyncio.wait_for(asyncio.gather(*[g.sleep() for g in guests]), timeout)
+                timings["guest_sleep"] = time.perf_counter() - t0
                 logger.info("dynamic_inference: %s guest sleep in %.2fs",
-                            lend.donor, time.perf_counter() - t0)
+                            lend.donor, timings["guest_sleep"])
                 lend.return_stage = 3
             if not reactivate_home:
                 # A new guest will immediately reuse the same cards. Keep home
@@ -242,8 +295,9 @@ class BoundaryExecutor:
                 # 4. home engines wake (I3: guests are asleep first)
                 t0 = time.perf_counter()
                 await asyncio.wait_for(asyncio.gather(*[r.wake_up() for r in unit]), timeout)
+                timings["home_wake"] = time.perf_counter() - t0
                 logger.info("dynamic_inference: %s wake in %.2fs",
-                            lend.home_policy, time.perf_counter() - t0)
+                            lend.home_policy, timings["home_wake"])
                 lend.return_stage = 4
             if lend.return_stage < 5:
                 # 5. Refresh home before it re-enters the LB. Boundary returns
@@ -254,18 +308,23 @@ class BoundaryExecutor:
                     lend.home_policy, unit, step,
                     timeout=self.config.weight_sync_timeout_s,
                 )
+                timings["weight_sync"] = time.perf_counter() - t0
                 logger.info("dynamic_inference: %s return vLLM clone in %.2fs",
-                            lend.home_policy, time.perf_counter() - t0)
+                            lend.home_policy, timings["weight_sync"])
                 lend.return_stage = 5
             if lend.return_stage < 6:
                 # 6. Re-attach to the persistent home weight manager.
+                t0 = time.monotonic()
                 self._add_replicas(home_h.standalone_checkpoint_manager, unit)
+                timings["publish_home_to_checkpoint_manager"] = time.monotonic() - t0
                 lend.return_stage = 6
             if lend.return_stage < 7:
                 # 7. Route only after current home weights are present. Keeping
                 #    SCM and LB stages separate identifies which side completed
                 #    if the remote routing change fails.
+                t0 = time.monotonic()
                 await self._ray(home_h.lb_handle.add_servers.remote(home_servers))
+                timings["add_home_routing"] = time.monotonic() - t0
                 lend.return_stage = 7
         except Exception as exc:
             raise ReturnFailedError(
@@ -276,6 +335,7 @@ class BoundaryExecutor:
             "dynamic_inference: return %s -> %s at step %d%s",
             lend.home_policy, lend.donor, step, " (early)" if early else "",
         )
+        return timings
 
     # ================================================================ push
     async def _clone_weights(self, policy: str, replicas, step: int, timeout: float) -> None:

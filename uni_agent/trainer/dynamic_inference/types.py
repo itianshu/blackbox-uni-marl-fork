@@ -172,6 +172,9 @@ class LendRecord:
     # Last completed return stage, retained for failure diagnosis. A failed
     # executor is terminal; this does not authorize retry after remote timeout.
     return_stage: int = 0
+    # Per-stage wall times for the physical borrow transaction. These are
+    # observability-only and do not participate in scheduling decisions.
+    borrow_timings: dict[str, float] = field(default_factory=dict, repr=False)
 
 
 @dataclass
